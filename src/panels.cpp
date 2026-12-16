@@ -987,16 +987,66 @@ static nc_color safe_color()
     return s_color;
 }
 
-static int get_int_digits( const int &digits )
+namespace
 {
-    int temp = std::abs( digits );
-    if( digits > 0 ) {
-        return static_cast<int>( std::log10( static_cast<double>( temp ) ) ) + 1;
-    } else if( digits < 0 ) {
-        return static_cast<int>( std::log10( static_cast<double>( temp ) ) ) + 2;
+
+/// Width in terminal cells of `value` printed as a decimal, counting a leading minus.
+auto digit_width( const int value ) -> int
+{
+    auto width = value < 0 ? 2 : 1;
+    for( auto magnitude = std::abs( static_cast<long long>( value ) ); magnitude >= 10;
+         magnitude /= 10 ) {
+        ++width;
     }
-    return 1;
+    return width;
 }
+
+/// Input for compute_vehicle_speed_columns.
+struct vehicle_speed_params {
+    int base;
+    int panel_width;
+    std::string unit;
+    int current_speed;
+    int target_speed;
+    bool cruise_on;
+};
+
+/// Column positions of the vehicle speed line, as 0-based cell offsets from the panel's
+/// left edge. `unit` is the unit label after trimming it to the panel width.
+struct vehicle_speed_columns {
+    std::string unit;
+    int current;
+    int cruise_marker;
+    int cruise_target;
+    int flight_label;
+    int flight_value;
+};
+
+/// Lay out the vehicle speed line for a panel `panel_width` cells wide whose unit label
+/// starts at `base`. The label is followed by the current speed, and, when cruising, a
+/// '>' marker and the target speed. Every column is derived from the measured label
+/// width, so any translation of the unit label keeps the fields apart. The label itself
+/// is trimmed to the panel so a wide translation cannot spill past the right edge.
+auto compute_vehicle_speed_columns( const vehicle_speed_params &params ) -> vehicle_speed_columns
+{
+    constexpr auto label_suffix_width = 2; // " :"
+    const auto label_width = std::max( 0, params.panel_width - params.base - label_suffix_width );
+    // utf8_truncate() treats a length of zero as "no limit", so handle it explicitly.
+    const auto label = label_width == 0 ? std::string() : utf8_truncate( params.unit, label_width );
+    const auto current = params.base + utf8_width( label ) + 3;
+    const auto offset = digit_width( params.current_speed );
+    const auto cruise_marker = current + offset + 1;
+    const auto cruise_target = current + offset + 3;
+    const auto flight_label = params.cruise_on
+                              ? cruise_target + digit_width( params.target_speed ) + 2
+                              : cruise_marker;
+    constexpr auto flight_text_width = 8; // "flight: "
+    return { .unit = label, .current = current, .cruise_marker = cruise_marker,
+             .cruise_target = cruise_target, .flight_label = flight_label,
+             .flight_value = flight_label + flight_text_width };
+}
+
+} // namespace
 
 // ===============================
 // panels code
@@ -2121,25 +2171,27 @@ static void draw_veh_compact( const avatar &u, const catacurses::window &w )
         nc_color col_vel = strain <= 0 ? c_light_blue :
                            ( strain <= 0.2 ? c_yellow :
                              ( strain <= 0.4 ? c_light_red : c_red ) );
-        int t_speed = static_cast<int>( convert_velocity( veh->cruise_velocity, VU_VEHICLE ) );
-        int c_speed = static_cast<int>( convert_velocity( veh->velocity, VU_VEHICLE ) );
-        int offset = get_int_digits( c_speed );
-        const std::string type = velocity_units( VU_VEHICLE );
-        mvwprintz( w, point( 6, 0 ), c_light_gray, "%s :", type );
-        mvwprintz( w, point( 13, 0 ), col_vel, "%d", c_speed );
+        const auto t_speed = static_cast<int>( convert_velocity( veh->cruise_velocity, VU_VEHICLE ) );
+        const auto c_speed = static_cast<int>( convert_velocity( veh->velocity, VU_VEHICLE ) );
+        const auto cols = compute_vehicle_speed_columns( {
+            .base = 6,
+            .panel_width = getmaxx( w ),
+            .unit = velocity_units( VU_VEHICLE ),
+            .current_speed = c_speed,
+            .target_speed = t_speed,
+            .cruise_on = veh->cruise_on,
+        } );
+        mvwprintz( w, point( 6, 0 ), c_light_gray, "%s :", cols.unit );
+        mvwprintz( w, point( cols.current, 0 ), col_vel, "%d", c_speed );
         if( veh->cruise_on ) {
-            mvwprintz( w, point( 14 + offset, 0 ), c_light_gray, "%s", ">" );
-            mvwprintz( w, point( 16 + offset, 0 ), c_light_green, "%d", t_speed );
+            mvwprintz( w, point( cols.cruise_marker, 0 ), c_light_gray, ">" );
+            mvwprintz( w, point( cols.cruise_target, 0 ), c_light_green, "%d", t_speed );
         }
         if( veh->has_part( "WING" ) ) {
-            int start = 14 + offset;
-            if( veh->cruise_on ) {
-                start = 16 + offset + get_int_digits( t_speed ) + 2;
-            }
-            int needed_speed = veh->get_takeoff_speed();
-            mvwprintz( w, point( start, 0 ), c_light_gray, "flight: " );
-            nc_color lift_color = c_speed > needed_speed ? c_light_green : c_light_red;
-            mvwprintz( w, point( start + 8, 0 ), lift_color, "%d", needed_speed );
+            const auto needed_speed = veh->get_takeoff_speed();
+            mvwprintz( w, point( cols.flight_label, 0 ), c_light_gray, "flight: " );
+            const auto lift_color = c_speed > needed_speed ? c_light_green : c_light_red;
+            mvwprintz( w, point( cols.flight_value, 0 ), lift_color, "%d", needed_speed );
         }
     }
 
@@ -2165,25 +2217,27 @@ static void draw_veh_padding( const avatar &u, const catacurses::window &w )
         nc_color col_vel = strain <= 0 ? c_light_blue :
                            ( strain <= 0.2 ? c_yellow :
                              ( strain <= 0.4 ? c_light_red : c_red ) );
-        int t_speed = static_cast<int>( convert_velocity( veh->cruise_velocity, VU_VEHICLE ) );
-        int c_speed = static_cast<int>( convert_velocity( veh->velocity, VU_VEHICLE ) );
-        int offset = get_int_digits( c_speed );
-        const std::string type = velocity_units( VU_VEHICLE );
-        mvwprintz( w, point( 7, 0 ), c_light_gray, "%s :", type );
-        mvwprintz( w, point( 14, 0 ), col_vel, "%d", c_speed );
+        const auto t_speed = static_cast<int>( convert_velocity( veh->cruise_velocity, VU_VEHICLE ) );
+        const auto c_speed = static_cast<int>( convert_velocity( veh->velocity, VU_VEHICLE ) );
+        const auto cols = compute_vehicle_speed_columns( {
+            .base = 7,
+            .panel_width = getmaxx( w ),
+            .unit = velocity_units( VU_VEHICLE ),
+            .current_speed = c_speed,
+            .target_speed = t_speed,
+            .cruise_on = veh->cruise_on,
+        } );
+        mvwprintz( w, point( 7, 0 ), c_light_gray, "%s :", cols.unit );
+        mvwprintz( w, point( cols.current, 0 ), col_vel, "%d", c_speed );
         if( veh->cruise_on ) {
-            mvwprintz( w, point( 15 + offset, 0 ), c_light_gray, "%s", ">" );
-            mvwprintz( w, point( 17 + offset, 0 ), c_light_green, "%d", t_speed );
+            mvwprintz( w, point( cols.cruise_marker, 0 ), c_light_gray, ">" );
+            mvwprintz( w, point( cols.cruise_target, 0 ), c_light_green, "%d", t_speed );
         }
         if( veh->has_part( "WING" ) ) {
-            int start = 15 + offset;
-            if( veh->cruise_on ) {
-                start = 17 + offset + get_int_digits( t_speed ) + 2;
-            }
-            int needed_speed = veh->get_takeoff_speed();
-            mvwprintz( w, point( start, 0 ), c_light_gray, "flight: " );
-            nc_color lift_color = c_speed > needed_speed ? c_light_green : c_light_red;
-            mvwprintz( w, point( start + 8, 0 ), lift_color, "%d", needed_speed );
+            const auto needed_speed = veh->get_takeoff_speed();
+            mvwprintz( w, point( cols.flight_label, 0 ), c_light_gray, "flight: " );
+            const auto lift_color = c_speed > needed_speed ? c_light_green : c_light_red;
+            mvwprintz( w, point( cols.flight_value, 0 ), lift_color, "%d", needed_speed );
         }
     }
 
@@ -2209,25 +2263,27 @@ static void draw_veh_classic( const avatar &u, const catacurses::window &w )
         nc_color col_vel = strain <= 0 ? c_light_blue :
                            ( strain <= 0.2 ? c_yellow :
                              ( strain <= 0.4 ? c_light_red : c_red ) );
-        int t_speed = static_cast<int>( convert_velocity( veh->cruise_velocity, VU_VEHICLE ) );
-        int c_speed = static_cast<int>( convert_velocity( veh->velocity, VU_VEHICLE ) );
-        int offset = get_int_digits( c_speed );
-        const std::string type = velocity_units( VU_VEHICLE );
-        mvwprintz( w, point( 6, 0 ), c_light_gray, "%s :", type );
-        mvwprintz( w, point( 13, 0 ), col_vel, "%d", c_speed );
+        const auto t_speed = static_cast<int>( convert_velocity( veh->cruise_velocity, VU_VEHICLE ) );
+        const auto c_speed = static_cast<int>( convert_velocity( veh->velocity, VU_VEHICLE ) );
+        const auto cols = compute_vehicle_speed_columns( {
+            .base = 6,
+            .panel_width = getmaxx( w ),
+            .unit = velocity_units( VU_VEHICLE ),
+            .current_speed = c_speed,
+            .target_speed = t_speed,
+            .cruise_on = veh->cruise_on,
+        } );
+        mvwprintz( w, point( 6, 0 ), c_light_gray, "%s :", cols.unit );
+        mvwprintz( w, point( cols.current, 0 ), col_vel, "%d", c_speed );
         if( veh->cruise_on ) {
-            mvwprintz( w, point( 14 + offset, 0 ), c_light_gray, "%s", ">" );
-            mvwprintz( w, point( 16 + offset, 0 ), c_light_green, "%d", t_speed );
+            mvwprintz( w, point( cols.cruise_marker, 0 ), c_light_gray, ">" );
+            mvwprintz( w, point( cols.cruise_target, 0 ), c_light_green, "%d", t_speed );
         }
         if( veh->has_part( "WING" ) ) {
-            int start = 14 + offset;
-            if( veh->cruise_on ) {
-                start = 16 + offset + get_int_digits( t_speed ) + 2;
-            }
-            int needed_speed = veh->get_takeoff_speed();
-            mvwprintz( w, point( start, 0 ), c_light_gray, "flight: " );
-            nc_color lift_color = c_speed > needed_speed ? c_light_green : c_light_red;
-            mvwprintz( w, point( start + 8, 0 ), lift_color, "%d", needed_speed );
+            const auto needed_speed = veh->get_takeoff_speed();
+            mvwprintz( w, point( cols.flight_label, 0 ), c_light_gray, "flight: " );
+            const auto lift_color = c_speed > needed_speed ? c_light_green : c_light_red;
+            mvwprintz( w, point( cols.flight_value, 0 ), lift_color, "%d", needed_speed );
         }
     }
 
